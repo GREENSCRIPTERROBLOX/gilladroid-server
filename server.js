@@ -1,6 +1,7 @@
 'use strict';
 
 const http = require('http');
+const crypto = require('crypto');
 
 const PORT = Number(process.env.PORT) || 8080;
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS) || 10;
@@ -8,13 +9,18 @@ const EXPIRE_MS = Number(process.env.EXPIRE_MS) || 10000;
 const GAME_KEY = process.env.GAME_KEY || '';
 const MAX_BODY_BYTES = 2048;
 const MAX_ROOMS = 5000;
+const POSE_LENGTH = 17;
+const EVENT_TYPES = new Set(['grab', 'release', 'kill']);
+const MAX_OUTBOX = 64;
+const EPOCH = crypto.randomBytes(6).toString('hex');
+const POSE_LIMIT = 100000;
 
 const CODE_MIN = 4;
 const CODE_MAX = 10;
 const NAME_MIN = 2;
 const NAME_MAX = 16;
 
-const players = new Map(); // id -> { lastSeen, room }  (room = key or '')
+const players = new Map(); // id -> { lastSeen, room, pub, pose, outbox, nextSeq }  (room = key or '', pub = public alias)
 const rooms = new Map();   // key -> { key, isPrivate, members: Set<id> }
 
 // ---------- pure validation (mirrors RoomNaming in RoomModel.cs) ----------
@@ -50,7 +56,7 @@ function validId(id) {
 function touch(id) {
   let p = players.get(id);
   if (!p) {
-    p = { lastSeen: 0, room: '' };
+    p = { lastSeen: 0, room: '', pub: crypto.randomBytes(6).toString('hex'), pose: null, outbox: [], nextSeq: 1 };
     players.set(id, p);
   }
   p.lastSeen = Date.now();
@@ -62,9 +68,19 @@ function leave(id) {
   if (!p || !p.room) return;
   const r = rooms.get(p.room);
   p.room = '';
+  p.pose = null;
+  p.outbox = [];
   if (!r) return;
   r.members.delete(id);
   if (r.members.size === 0) rooms.delete(r.key);
+}
+
+function validPose(pose) {
+  if (!Array.isArray(pose) || pose.length !== POSE_LENGTH) return false;
+  for (const v of pose) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || Math.abs(v) > POSE_LIMIT) return false;
+  }
+  return true;
 }
 
 function enter(id, room) {
@@ -91,6 +107,14 @@ function snapshot(id, error) {
     if (!r.isPrivate) list.push({ name: r.key, players: r.members.size, max: MAX_PLAYERS });
   }
   list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const others = [];
+  if (room) {
+    for (const memberId of room.members) {
+      if (memberId === id) continue;
+      const m = players.get(memberId);
+      if (m && m.pose) others.push({ id: m.pub, pose: m.pose });
+    }
+  }
   return {
     ok: !error,
     error: error || '',
@@ -99,11 +123,49 @@ function snapshot(id, error) {
     roomPrivate: room ? room.isPrivate : false,
     roomPlayers: room ? room.members.size : 0,
     roomMax: MAX_PLAYERS,
-    rooms: list
+    rooms: list,
+    others,
+    you: p ? p.pub : '',
+    epoch: EPOCH,
+    events: p ? p.outbox : []
   };
 }
 
 // ---------- operations: each returns an error string or null ----------
+function opEvent(id, body) {
+  const me = players.get(id);
+  const room = me.room ? rooms.get(me.room) : null;
+  if (!room) return 'NOT IN A ROOM';
+  if (!EVENT_TYPES.has(body.evType)) return 'BAD EVENT';
+  const data = Array.isArray(body.evData) ? body.evData : [];
+  if (data.length > 12) return 'BAD EVENT';
+  for (const v of data) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || Math.abs(v) > POSE_LIMIT) return 'BAD EVENT';
+  }
+
+  let target = null;
+  for (const memberId of room.members) {
+    const m = players.get(memberId);
+    if (m && m !== me && m.pub === body.evTarget) target = m;
+  }
+  if (!target) return 'BAD TARGET';
+
+  const recipients = [];
+  if (body.evType === 'kill') {
+    for (const memberId of room.members) {
+      const m = players.get(memberId);
+      if (m && m !== me) recipients.push(m);
+    }
+  } else {
+    recipients.push(target);
+  }
+  for (const r of recipients) {
+    r.outbox.push({ seq: r.nextSeq++, from: me.pub, type: body.evType, target: target.pub, data });
+    while (r.outbox.length > MAX_OUTBOX) r.outbox.shift();
+  }
+  return null;
+}
+
 function opCreate(id, body) {
   const isPrivate = body.isPrivate === true;
   const k = roomKey(isPrivate, body.name);
@@ -141,10 +203,16 @@ function opQuick(id) {
 
 function handle(body) {
   if (!body || !validId(body.id)) return { status: 400, json: { ok: false, error: 'BAD REQUEST' } };
-  touch(body.id);
+  const me = touch(body.id);
+  const ack = Number.isInteger(body.ack) ? body.ack : 0;
+  if (ack > 0) me.outbox = me.outbox.filter((e) => e.seq > ack);
   let error = null;
   switch (body.op) {
     case 'state': break;
+    case 'event': error = opEvent(body.id, body); break;
+    case 'pose':
+      if (me.room && validPose(body.pose)) me.pose = body.pose;
+      break;
     case 'create': error = opCreate(body.id, body); break;
     case 'join': error = opJoin(body.id, body); break;
     case 'quick': error = opQuick(body.id); break;
@@ -167,6 +235,16 @@ function createServer() {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end('ok');
       return;
+    }
+    if (req.method === 'GET' && req.url === '/stats') {
+      sweep();
+      const publicRooms = [];
+      let privateRooms = 0;
+      for (const r of rooms.values()) {
+        if (r.isPrivate) privateRooms++;
+        else publicRooms.push({ name: r.key, players: r.members.size });
+      }
+      return send(res, 200, { online: players.size, publicRooms, privateRooms });
     }
     if (req.method !== 'POST' || req.url !== '/rpc') return send(res, 404, { ok: false, error: 'NOT FOUND' });
     if (GAME_KEY && req.headers['x-game-key'] !== GAME_KEY) return send(res, 401, { ok: false, error: 'UNAUTHORIZED' });
@@ -205,4 +283,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createServer, handle, sweep, validateCode, validateName };
+module.exports = { createServer, handle, sweep, validateCode, validateName, validPose };
